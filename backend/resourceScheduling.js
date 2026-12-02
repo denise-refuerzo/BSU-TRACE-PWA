@@ -10,7 +10,14 @@ function validateWindow(date, start, end) {
   }
 }
 
-async function availability(client, {date, start, end, type, assetName, exclude = 0, allowLegacy = false}) {
+async function availability(client, {date, start, end, type, assetName, assetNames, exclude = 0, allowLegacy = false}) {
+  if (Array.isArray(assetNames) && assetNames.length) {
+    for (const name of [...new Set(assetNames)]) {
+      const result = await availability(client, {date,start,end,type,assetName:name,exclude,allowLegacy});
+      if (!result.available) return {...result, reason: `${name}: ${result.reason}`};
+    }
+    return {available:true,reason:"All selected rooms are available."};
+  }
   validateWindow(date, start, end);
 
   if (type === 'Vehicle') {
@@ -105,7 +112,7 @@ async function availability(client, {date, start, end, type, assetName, exclude 
       AND start_time < ($2::date + $4::time) AND end_time > ($2::date + $3::time)
     UNION ALL 
     SELECT 1 FROM public.bookings b JOIN public.gm_requirements gm USING (booking_id)
-    WHERE gm.asd_id = $1 AND b.reservation_date = $2
+    WHERE (gm.asd_id = $1 OR EXISTS (SELECT 1 FROM public.booking_facilities bf WHERE bf.booking_id=b.booking_id AND bf.asd_id=$1)) AND b.reservation_date = $2
       AND b.status IN ('Confirmed','Approved','Ongoing','Delayed','Rescheduled','Resource Reassigned') AND b.booking_id <> $5
       AND gm.start_time < $4::time AND gm.end_time > $3::time
   `, [id, date, start, end, exclude]);
@@ -123,7 +130,7 @@ async function assertConfirmable(client, bookingId) {
     SELECT b.booking_type, to_char(b.reservation_date, 'YYYY-MM-DD') AS date,
       COALESCE(gm.start_time, vr.pick_up_time)::text AS start, 
       COALESCE(gm.end_time, vr.drop_off_time)::text AS end,
-      ad.asset_name, vr.assigned_vehicle_id, vr.assigned_driver_id
+      ad.asset_name, ARRAY(SELECT a.asset_name FROM public.booking_facilities bf JOIN public.asset_details a USING(asd_id) WHERE bf.booking_id=b.booking_id ORDER BY a.asd_id) AS asset_names, vr.assigned_vehicle_id, vr.assigned_driver_id
     FROM public.bookings b 
     LEFT JOIN public.gm_requirements gm USING (booking_id)
     LEFT JOIN public.vehicle_requirements vr USING (booking_id)
@@ -138,7 +145,8 @@ async function assertConfirmable(client, bookingId) {
   const free = await availability(client, { 
     ...b, 
     type: b.booking_type, 
-    assetName: b.asset_name, 
+    assetName: b.asset_name,
+    assetNames: b.asset_names,
     exclude: bookingId, 
     allowLegacy: true 
   });

@@ -35,7 +35,7 @@ export default function RequestFacilitiesPage({ userId, officeName = '', facilit
 
   const [form, setForm] = useState({
     reservationDate: '', purpose: '', department: officeName, intendedDates: [''], facilityDetails: {},
-    startTime: '', endTime: '', expectedAttendees: '', assetName: '',
+    startTime: '', endTime: '', expectedAttendees: '', assetName: '', assetNames: [],
     destination: '', officialPassengers: [''], preparedByName: '', preparedByPosition: '',
     recommendingApprovalOfficeId: '', recommendingApprovalUserId: '',
     approvedByOfficeId: '', approvedByUserId: '', serviceTypeId: '3', pickUpTime: '', dropOffTime: ''
@@ -157,7 +157,7 @@ export default function RequestFacilitiesPage({ userId, officeName = '', facilit
         const data = await response.json();
         if (active && response.ok) {
           setFacilityOptions(Array.isArray(data) ? data : []);
-          setForm(previous => ({...previous, assetName: data.some(option => option.asset_name === previous.assetName) ? previous.assetName : ''}));
+          setForm(previous => ({...previous, assetName: data.some(option => option.asset_name === previous.assetName) ? previous.assetName : '', assetNames: (previous.assetNames || []).filter(name => data.some(option => option.asset_name === name))}));
         }
       } finally { if (active) setFacilityOptionsLoading(false); }
     }, 250);
@@ -183,6 +183,9 @@ export default function RequestFacilitiesPage({ userId, officeName = '', facilit
     }
 
     if (activeFacility !== 'Van') {
+      if (activeFacility === 'Multimedia Room' && !form.assetNames?.length) {
+        return Swal.fire({icon:'warning',title:'Select rooms',text:'Choose at least one available room.'});
+      }
       const details = form.facilityDetails;
       if (!details.purposes?.length || !details.participants?.length) {
         return Swal.fire({icon: 'warning', title: 'Complete the form', text: 'Select at least one purpose and participant category.'});
@@ -212,7 +215,7 @@ export default function RequestFacilitiesPage({ userId, officeName = '', facilit
         setShowFormModal(false);
         setForm({ reservationDate: '', purpose: '', department: officeName, intendedDates: [''], facilityDetails: {
           requestedByName: signatories?.requestedBy?.name || '', requestedByPosition: signatories?.requestedBy?.position || signatories?.requestedBy?.officeName || ''
-        }, startTime: '', endTime: '', expectedAttendees: '', assetName: '', destination: '', officialPassengers: [''],
+        }, startTime: '', endTime: '', expectedAttendees: '', assetName: '', assetNames: [], destination: '', officialPassengers: [''],
         preparedByName: signatories?.requestedBy?.name || '', preparedByPosition: signatories?.requestedBy?.position || signatories?.requestedBy?.officeName || '',
         recommendingApprovalOfficeId: '', recommendingApprovalUserId: '', approvedByOfficeId: '', approvedByUserId: '',
         serviceTypeId: '3', pickUpTime: '', dropOffTime: '' });

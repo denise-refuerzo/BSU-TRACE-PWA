@@ -10,7 +10,7 @@ module.exports = (app, pool, requireAuth, sendBookingEmail = sendBookingUpdateEm
   };
   const activeStatuses = "('Confirmed','Approved','Ongoing','Delayed','Rescheduled','Resource Reassigned')";
   async function assertNoUpcomingApproved(client, kind, id) {
-    const resourceClause = kind === 'assets' ? 'gm.asd_id=$1' : kind === 'vehicles' ? 'vr.assigned_vehicle_id=$1' : 'vr.assigned_driver_id=$1';
+    const resourceClause = kind === 'assets' ? '(gm.asd_id=$1 OR EXISTS(SELECT 1 FROM public.booking_facilities bf WHERE bf.booking_id=b.booking_id AND bf.asd_id=$1))' : kind === 'vehicles' ? 'vr.assigned_vehicle_id=$1' : 'vr.assigned_driver_id=$1';
     const result = await client.query(`SELECT count(*)::int AS count
       FROM public.bookings b LEFT JOIN public.gm_requirements gm USING(booking_id)
       LEFT JOIN public.vehicle_requirements vr USING(booking_id)
@@ -54,7 +54,7 @@ module.exports = (app, pool, requireAuth, sendBookingEmail = sendBookingUpdateEm
       const conflicts=await client.query(`SELECT count(*)::int AS count FROM public.bookings b
         LEFT JOIN public.gm_requirements gm USING(booking_id) LEFT JOIN public.vehicle_requirements vr USING(booking_id)
         WHERE b.status IN ('Confirmed','Approved','Ongoing','Delayed','Rescheduled','Resource Reassigned')
-          AND (gm.asd_id=$1 OR ($4::integer IS NOT NULL AND (vr.assigned_vehicle_id=$4 OR vr.assigned_vehicle_id IS NULL)) OR vr.assigned_driver_id=$5)
+          AND (gm.asd_id=$1 OR EXISTS(SELECT 1 FROM public.booking_facilities bf WHERE bf.booking_id=b.booking_id AND bf.asd_id=$1) OR ($4::integer IS NOT NULL AND (vr.assigned_vehicle_id=$4 OR vr.assigned_vehicle_id IS NULL)) OR vr.assigned_driver_id=$5)
         AND (b.reservation_date + COALESCE(gm.start_time,vr.pick_up_time)) < $3::timestamp
         AND (b.reservation_date + CASE WHEN vr.pick_up_time>=vr.drop_off_time THEN '23:59:59'::time ELSE COALESCE(gm.end_time,vr.drop_off_time) END) > $2::timestamp`,[assetId||null,from,until,vehicleId||null,driverId||null]);
       const conflictCount = Number(conflicts.rows[0]?.count || 0);
@@ -66,7 +66,7 @@ module.exports = (app, pool, requireAuth, sendBookingEmail = sendBookingUpdateEm
           to_char(b.reservation_date,'YYYY-MM-DD') AS date,gm.start_time::text AS start,gm.end_time::text AS end
           FROM public.bookings b JOIN public.gm_requirements gm USING(booking_id)
           JOIN public."User" u ON u.u_id=b.u_id
-          WHERE gm.asd_id=$1 AND b.status IN ('Pending','Reserved')
+          WHERE (gm.asd_id=$1 OR EXISTS(SELECT 1 FROM public.booking_facilities bf WHERE bf.booking_id=b.booking_id AND bf.asd_id=$1)) AND b.status IN ('Pending','Reserved')
             AND b.reservation_date + gm.start_time < $3::timestamp
             AND b.reservation_date + gm.end_time > $2::timestamp
           FOR UPDATE OF b`,[assetId,from,until]);
@@ -110,7 +110,7 @@ module.exports = (app, pool, requireAuth, sendBookingEmail = sendBookingUpdateEm
       to_char(b.reservation_date,'YYYY-MM-DD') AS reservation_date,u.full_name AS requestor,u.uni_email AS requestor_email,
       COALESCE(gm.start_time,vr.pick_up_time)::text AS start_time,
       COALESCE(gm.end_time,vr.drop_off_time)::text AS end_time,
-      ad.asset_name,vr.destination,vr.assigned_vehicle_id,vr.assigned_driver_id,
+      COALESCE((SELECT string_agg(a.asset_name, ', ' ORDER BY a.asset_name) FROM public.booking_facilities bf JOIN public.asset_details a USING(asd_id) WHERE bf.booking_id=b.booking_id),ad.asset_name) AS asset_name,vr.destination,vr.assigned_vehicle_id,vr.assigned_driver_id,
       vr.vehicle_to_be_used,vr.designated_driver,
       latest.reason AS latest_reason,latest.notification_message AS latest_notification,
       latest.created_at AS latest_update_at
@@ -139,7 +139,7 @@ module.exports = (app, pool, requireAuth, sendBookingEmail = sendBookingUpdateEm
       const found=await client.query(`SELECT b.booking_id,b.booking_type,b.status,b.purpose,to_char(b.reservation_date,'YYYY-MM-DD') AS reservation_date,
         COALESCE(gm.start_time,vr.pick_up_time)::text AS start_time,
         COALESCE(gm.end_time,vr.drop_off_time)::text AS end_time,gm.asd_id AS facility_id,
-        vr.asd_id AS vehicle_asset_id,vr.assigned_vehicle_id,ad.asset_name,u.full_name,u.uni_email AS requestor_email
+        vr.asd_id AS vehicle_asset_id,vr.assigned_vehicle_id,ad.asset_name,ARRAY(SELECT a.asset_name FROM public.booking_facilities bf JOIN public.asset_details a USING(asd_id) WHERE bf.booking_id=b.booking_id) AS asset_names,u.full_name,u.uni_email AS requestor_email
         FROM public.bookings b JOIN public."User" u ON u.u_id=b.u_id
         LEFT JOIN public.gm_requirements gm USING(booking_id) LEFT JOIN public.vehicle_requirements vr USING(booking_id)
         LEFT JOIN public.asset_details ad ON ad.asd_id=COALESCE(gm.asd_id,vr.asd_id)
@@ -164,7 +164,7 @@ module.exports = (app, pool, requireAuth, sendBookingEmail = sendBookingUpdateEm
       }
       if(['Delayed','Rescheduled'].includes(nextStatus)) {
         const free=await availability(client,{date:newDate,start:newStart,end:newEnd,type:booking.booking_type,
-          assetName:booking.asset_name,exclude:booking.booking_id,allowLegacy:true});
+          assetName:booking.asset_name,assetNames:booking.asset_names,exclude:booking.booking_id,allowLegacy:true});
         if(!free.available) throw new Error(free.reason||'The revised schedule conflicts with another booking.');
         await client.query('UPDATE public.bookings SET reservation_date=$1 WHERE booking_id=$2',[newDate,booking.booking_id]);
         if(booking.booking_type==='Vehicle') await client.query('UPDATE public.vehicle_requirements SET pick_up_time=$1,drop_off_time=$2 WHERE booking_id=$3',[newStart,newEnd,booking.booking_id]);
@@ -195,7 +195,9 @@ module.exports = (app, pool, requireAuth, sendBookingEmail = sendBookingUpdateEm
           JOIN public."User" u ON u.u_id=b.u_id
           WHERE b.booking_id<>$1 AND b.reservation_date=$2::date
           AND b.status IN ('Confirmed','Approved','Ongoing','Delayed','Rescheduled','Resource Reassigned')
-          AND (($3::integer IS NOT NULL AND gm.asd_id=$3) OR ($4::integer IS NOT NULL AND vr.assigned_vehicle_id=$4))
+          AND (($3::integer IS NOT NULL AND (gm.asd_id=$3 OR EXISTS(
+            SELECT 1 FROM public.booking_facilities current_rooms JOIN public.booking_facilities next_rooms USING(asd_id)
+            WHERE current_rooms.booking_id=$1 AND next_rooms.booking_id=b.booking_id))) OR ($4::integer IS NOT NULL AND vr.assigned_vehicle_id=$4))
           AND COALESCE(gm.start_time,vr.pick_up_time)>=$5::time
           AND COALESCE(gm.start_time,vr.pick_up_time)<$6::time
           ORDER BY COALESCE(gm.start_time,vr.pick_up_time) LIMIT 1`,[booking.booking_id,booking.reservation_date,

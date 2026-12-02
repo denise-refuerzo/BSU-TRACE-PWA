@@ -39,27 +39,7 @@ export const forecastChartOptions = {
     },
     legend: {
       ...baseChartOptions.plugins.legend,
-      onClick(_event, legendItem, legend) {
-        const chart = legend.chart;
-        const datasetIndex = legendItem.datasetIndex;
-        const willBeVisible = !chart.isDatasetVisible(datasetIndex);
-
-        chart.setDatasetVisibility(datasetIndex, willBeVisible);
-        legendItem.hidden = !willBeVisible;
-
-        const forecastStart = getForecastFocusStart(
-          chart.data.datasets,
-          index => chart.isDatasetVisible(index)
-        );
-        if (forecastStart == null) {
-          delete chart.options.scales.x.min;
-          delete chart.options.scales.x.max;
-        } else {
-          chart.options.scales.x.min = forecastStart;
-          chart.options.scales.x.max = chart.data.labels.length - 1;
-        }
-        chart.update();
-      }
+      onClick() {}
     }
   },
   scales: {
@@ -81,7 +61,7 @@ export function getForecastFocusStart(datasets = [], isVisible = () => true) {
 
 export function buildForecastChartData(rows = [], fill = true) {
   return {
-    labels: rows.map(item => item.date),
+    labels: rows.map(item => item.date + (item.simulated_day ? ' · synthetic' : '')),
     datasets: [
       { label: 'Van history', data: rows.map(item => item.van_hist), borderColor: '#2563eb', backgroundColor: 'rgba(37,99,235,.10)', fill, tension: .3, spanGaps: true },
       { label: 'Facility history', data: rows.map(item => item.fac_hist), borderColor: '#059669', backgroundColor: 'rgba(5,150,105,.10)', fill, tension: .3, spanGaps: true },
