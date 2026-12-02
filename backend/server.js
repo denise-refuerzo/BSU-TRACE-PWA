@@ -2073,7 +2073,7 @@ app.get('/api/resources/my-requests', requireAuth, async (req, res) => {
              b.department, b.created_at, b.updated_at, u.full_name AS requestor,
              COALESCE(gm.start_time, vr.pick_up_time)::text AS start_time,
              COALESCE(gm.end_time, vr.drop_off_time)::text AS end_time,
-             ad.asset_name, vr.destination, vr.passenger_count, vr.official_passengers,
+             COALESCE((SELECT string_agg(a.asset_name, ', ' ORDER BY a.asset_name) FROM public.booking_facilities bf JOIN public.asset_details a USING(asd_id) WHERE bf.booking_id=b.booking_id),ad.asset_name) AS asset_name, vr.destination, vr.passenger_count, vr.official_passengers,
              vr.vehicle_to_be_used, vr.designated_driver, vr.plate_number, vr.license_number,
              vr.prepared_by_name, vr.prepared_by_position,
              vr.recommending_approval_name, vr.recommending_approval_position,
@@ -2108,7 +2108,7 @@ app.get('/api/resources/bookings', requireAuth, async (req, res) => {
              CASE WHEN b.status = 'Reserved' THEN 'Pending' WHEN b.status = 'Confirmed' THEN 'Approved' ELSE b.status END AS status, u.full_name,
              gm.start_time as gm_start, gm.end_time as gm_end,
              vr.pick_up_time as vr_start, vr.drop_off_time as vr_end, vr.destination,
-             ad.asset_name
+             COALESCE((SELECT string_agg(a.asset_name, ', ' ORDER BY a.asset_name) FROM public.booking_facilities bf JOIN public.asset_details a USING(asd_id) WHERE bf.booking_id=b.booking_id),ad.asset_name) AS asset_name
       FROM public.bookings b
       JOIN public."User" u ON b.u_id = u.u_id
       LEFT JOIN public.gm_requirements gm ON b.booking_id = gm.booking_id
@@ -2128,7 +2128,7 @@ app.get('/api/resources/bookings', requireAuth, async (req, res) => {
 // ==========================================
 app.post('/api/resources/book', requireAuth, async (req, res) => {
   const { 
-    bookingType, assetName, reservationDate, purpose, department,
+    bookingType, assetName, assetNames, reservationDate, purpose, department,
     startTime, endTime, expectedAttendees, intendedDates, facilityDetails,
     destination, officialPassengers, serviceTypeId, pickUpTime, dropOffTime,
     recommendingApprovalOfficeId, recommendingApprovalUserId,
@@ -2168,6 +2168,11 @@ app.post('/api/resources/book', requireAuth, async (req, res) => {
   }
 
   const isFacility = bookingType === 'Room' || bookingType === 'Gymnasium';
+  const selectedFacilities = isFacility ? (bookingType === 'Room' && assetNames !== undefined ? assetNames : [assetName]) : [];
+  if (isFacility && (!Array.isArray(selectedFacilities) || !selectedFacilities.length || selectedFacilities.length > 50 ||
+      selectedFacilities.some(name => typeof name !== 'string' || !name.trim()) || new Set(selectedFacilities).size !== selectedFacilities.length)) {
+    return res.status(400).json({error:'Choose one or more distinct available rooms.'});
+  }
   const validDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
   const dates = isFacility ? intendedDates : [reservationDate];
@@ -2232,7 +2237,10 @@ app.post('/api/resources/book', requireAuth, async (req, res) => {
     await client.query('BEGIN');
     await lockSchedule(client);
 
-    const assetRes = await client.query(`SELECT asd_id FROM public.asset_details WHERE ast_id = CASE $2 WHEN 'Vehicle' THEN 4 WHEN 'Room' THEN 1 WHEN 'Gymnasium' THEN 2 END AND ($2 = 'Vehicle' OR asset_name = $1) ORDER BY asd_id LIMIT 1`, [assetName, bookingType]);
+    const assetRes = isFacility
+      ? await client.query('SELECT asd_id,asset_name FROM public.asset_details WHERE ast_id=$1 AND is_active=true AND asset_name=ANY($2::text[]) ORDER BY asd_id',[bookingType==='Room'?1:2,selectedFacilities])
+      : await client.query('SELECT asd_id FROM public.asset_details WHERE ast_id=4 ORDER BY asd_id LIMIT 1');
+    if (isFacility && assetRes.rows.length !== selectedFacilities.length) throw Object.assign(new Error('One or more selected facilities are unavailable.'),{status:409});
     if (assetRes.rows.length === 0) throw new Error("Target university asset resource not registered.");
     const asdId = assetRes.rows[0].asd_id;
 
@@ -2240,7 +2248,7 @@ app.post('/api/resources/book', requireAuth, async (req, res) => {
     const startPassed = await client.query(`SELECT ($1::date + $2::time) <= timezone('Asia/Manila',now()) AS passed`,
       [requestedDate,isFacility ? startTime : pickUpTime]);
     if (startPassed.rows[0].passed) throw Object.assign(new Error('The requested start time has passed. Choose a future time.'),{status:409});
-    const free = await availability(client, {date:requestedDate, start:isFacility ? startTime : pickUpTime, end:isFacility ? endTime : dropOffTime, type:bookingType, assetName});
+    const free = await availability(client, {date:requestedDate, start:isFacility ? startTime : pickUpTime, end:isFacility ? endTime : dropOffTime, type:bookingType, assetName, assetNames:isFacility ? selectedFacilities : undefined});
     if (!free.available) throw Object.assign(new Error(free.reason), {status:409});
 
     // Insert the booking
@@ -2255,8 +2263,9 @@ app.post('/api/resources/book', requireAuth, async (req, res) => {
       await client.query(
         `INSERT INTO public.gm_requirements (asd_id, booking_id, start_time, end_time, expected_attendees, request_details)
          VALUES ($1, $2, $3, $4, $5, $6)`,
-        [asdId, bookingId, startTime, endTime, expectedAttendees, JSON.stringify(details)]
+        [asdId, bookingId, startTime, endTime, expectedAttendees, JSON.stringify({...details,rooms:selectedFacilities})]
       );
+      await client.query('INSERT INTO public.booking_facilities(booking_id,asd_id) SELECT $1,unnest($2::integer[])',[bookingId,assetRes.rows.map(asset=>asset.asd_id)]);
     } else if (bookingType === 'Vehicle') {
       const finalizedPickUp = pickUpTime && pickUpTime.trim() !== "" ? pickUpTime : "00:00:00";
       const finalizedDropOff = dropOffTime && dropOffTime.trim() !== "" ? dropOffTime : "00:00:00";
@@ -2305,7 +2314,7 @@ app.get('/api/procurement/reservations', requireAuth, async (req, res) => {
              u.uni_email as requestor_email,
              COALESCE(gm.start_time, vr.pick_up_time)::text as start_time,
              COALESCE(gm.end_time, vr.drop_off_time)::text as end_time,
-             ad.asset_name,
+             COALESCE((SELECT string_agg(a.asset_name, ', ' ORDER BY a.asset_name) FROM public.booking_facilities bf JOIN public.asset_details a USING(asd_id) WHERE bf.booking_id=b.booking_id),ad.asset_name) AS asset_name,
              -- Vehicle specific details
              vr.destination,
              vr.passenger_count,
@@ -2389,9 +2398,10 @@ app.get('/api/procurement/checklists/:bookingId/:type', requireAuth, async (req,
     if (existingChecklist.rows.length === 0) {
       // 2. If empty, generate them from the global template
       const roomAssetId = booking.rows[0].booking_type === 'Room' ? booking.rows[0].room_asset_id : null;
-      const templates = await client.query(`SELECT item_name FROM public.checklist_templates
-        WHERE booking_type=$1 AND asd_id IS NOT DISTINCT FROM $2::integer
-        ORDER BY template_id`, [booking.rows[0].booking_type, roomAssetId]);
+      const templates = await client.query(`SELECT DISTINCT t.item_name FROM public.checklist_templates t
+        WHERE t.booking_type=$1 AND (t.asd_id IS NOT DISTINCT FROM $2::integer
+          OR ($1='Room' AND EXISTS(SELECT 1 FROM public.booking_facilities bf WHERE bf.booking_id=$3 AND bf.asd_id=t.asd_id)))
+        ORDER BY t.item_name`, [booking.rows[0].booking_type, roomAssetId, internalBookingId]);
       if (templates.rows.length > 0) {
         for (let t of templates.rows) {
           await client.query(
@@ -2653,7 +2663,7 @@ app.get('/api/admin/dashboard-metrics', async (req, res) => {
 const PYTHON_MICROSERVICE_URL = process.env.PYTHON_MICROSERVICE_URL || 'http://localhost:8000';
 app.get('/api/analytics/peak-demand', requireAuth, async (req, res) => {
     try {
-        const response = await axios.get(`${PYTHON_MICROSERVICE_URL}/api/analytics/peak-demand`);
+        const response = await axios.get(`${PYTHON_MICROSERVICE_URL}/api/analytics/peak-demand`, {params: {facility: typeof req.query.facility === 'string' ? req.query.facility : undefined}});
         res.json(response.data);
     } catch (error) {
         console.error('Error fetching peak demand analytics:', error.message);

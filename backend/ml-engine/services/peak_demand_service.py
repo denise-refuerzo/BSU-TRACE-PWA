@@ -10,15 +10,20 @@ from sklearn.linear_model import PoissonRegressor, LogisticRegression
 from sklearn.pipeline import make_pipeline
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from database import read_combined_query
+from services.request_baseline import load_request_baseline
 from business_calendar import MANILA, HOLIDAYS
 
 FORECAST_DAYS = 30
+REGISTER_TOTAL_METHODS = ('weekday_scaled_28', 'weekday_scaled_84', 'weekday_scaled_blend')
 CATEGORIES = ('vehicle_demand', 'facility_demand')
 METHODS = ('recent_mean', 'seasonal_naive', 'weekday', 'weekday_28', 'weekday_180', 'weekday_365',
            'day_type_84',
            'booking_pickup_28', 'booking_pickup_180', 'booking_pickup_adaptive',
            'calendar_poisson', 'seasonal_smoothing', 'seasonal_level', 'seasonal_blend')
 LABELS = {'recent_mean':'Recent 28-day mean baseline', 'seasonal_naive':'Last-week seasonal baseline',
+          'weekday_scaled_28':'28-day demand level with weekday distribution',
+          'weekday_scaled_84':'84-day demand level with weekday distribution',
+          'weekday_scaled_blend':'Blended 28- and 84-day demand level with weekday distribution',
           'weekday':'Recent weekday baseline', 'calendar_poisson':'Calendar Poisson regression',
           'seasonal_smoothing':'Additive Holt-Winters with damped trend',
           'weekday_180':'180-day weekday averages', 'weekday_365':'365-day weekday averages',
@@ -33,7 +38,12 @@ _PROJECTION_CACHE = {}
 _PROJECTION_LOCK = Lock()
 
 
-def load_booking_history():
+def load_booking_history(facility=None):
+    baseline = load_request_baseline(facility)
+    if baseline is not None:
+        return baseline
+    if facility:
+        raise ValueError('Facility history has not been imported.')
     # All statuses, grouped by reservation AND creation date to support as-of tests.
     return read_combined_query("""SELECT reservation_date, booking_type, created_at::date AS created_date,
             COUNT(booking_id) AS daily_demand,
@@ -47,16 +57,26 @@ def load_booking_history():
 
 def daily_history(df, end):
     end = pd.Timestamp(end).normalize().tz_localize(None)
+    if df.attrs.get('coverage_end'):
+        end = min(end, pd.Timestamp(df.attrs['coverage_end']))
+    start = pd.Timestamp(df.attrs['coverage_start']) if df.attrs.get('coverage_start') else None
     df = df.copy()
     df['reservation_date'] = pd.to_datetime(df.reservation_date).dt.normalize()
     df = df[df.reservation_date <= end]
     if 'created_date' in df:
-        df = df[pd.to_datetime(df.created_date) <= end]
+        created = pd.to_datetime(df.created_date)
+        df = df[created.isna() | (created <= end)]
     if df.empty:
+        if start is not None and start <= end:
+            return pd.DataFrame(0., columns=CATEGORIES, index=pd.date_range(start,end))
         return pd.DataFrame(columns=CATEGORIES, index=pd.DatetimeIndex([]), dtype=float)
     df['category'] = df.booking_type.map(lambda x: 'vehicle_demand' if str(x).strip().lower()=='vehicle' else 'facility_demand')
     p = df.pivot_table(index='reservation_date',columns='category',values='daily_demand',aggfunc='sum')
-    return p.reindex(index=pd.date_range(p.index.min(),end),columns=CATEGORIES).fillna(0).astype(float)
+    return p.reindex(index=pd.date_range(start if start is not None else p.index.min(),end),columns=CATEGORIES).fillna(0).astype(float)
+
+
+def submission_dates_complete(df):
+    return 'created_date' in df and pd.to_datetime(df.created_date).notna().all()
 
 
 def calendar_features(index):
@@ -68,7 +88,15 @@ def calendar_features(index):
 
 def forecast_series(series, method, days=FORECAST_DAYS):
     index = pd.date_range(series.index[-1]+pd.Timedelta(days=1), periods=days)
-    if method == 'recent_mean':
+    if method in REGISTER_TOTAL_METHODS:
+        recent_mean = series.tail(28).mean()
+        longer_mean = series.tail(84).mean()
+        daily_level = {'weekday_scaled_28': recent_mean, 'weekday_scaled_84': longer_mean,
+                       'weekday_scaled_blend': (recent_mean + longer_mean) / 2}[method]
+        shape = forecast_series(series, 'weekday_365', days).to_numpy()
+        weights = shape / shape.sum() if shape.sum() > 0 else np.full(days, 1 / days)
+        values = weights * daily_level * days
+    elif method == 'recent_mean':
         values = np.repeat(series.tail(28).mean(), days)
     elif method == 'seasonal_naive':
         values = np.resize(series.tail(7).to_numpy(), days)
@@ -109,7 +137,9 @@ def select_demand_method(df, end, category):
     # Model choice targets the whole horizon, never final test scores.
     scores = {}
     end = pd.Timestamp(end).normalize().tz_localize(None)
-    for method in METHODS:
+    for method in METHODS + (REGISTER_TOTAL_METHODS if df.attrs.get('baseline') else ()):
+        if method.startswith('booking_pickup') and not submission_dates_complete(df):
+            continue
         errors, total_errors = [], []
         for offset in range(VALIDATION_PERIODS*FORECAST_DAYS,0,-FORECAST_DAYS):
             cutoff = end-pd.Timedelta(days=offset)
@@ -228,6 +258,8 @@ def select_peak_warning(df, end, category):
         actual = daily_history(df,index[-1])[category].reindex(index)
         observed.extend((actual>threshold).astype(int).tolist())
         for method in ('constant','weekday','weekday_recent','calendar_logistic','booking_pickup'):
+            if method == 'booking_pickup' and not submission_dates_complete(df):
+                continue
             outputs.setdefault(method,[]).extend(forecast_peak_probabilities(df,cutoff,category,index,threshold,method).tolist())
     y = np.asarray(observed)
     for method,p in outputs.items():
@@ -277,6 +309,8 @@ def build_peak_demand_projection(df, today=None):
     # Explicit today is a closed historical cutoff. Live use excludes the incomplete day.
     end = (pd.Timestamp(today).normalize().tz_localize(None) if today is not None else
            pd.Timestamp.now(tz=MANILA).tz_localize(None).normalize()-pd.Timedelta(days=1))
+    if df.attrs.get('baseline'):
+        return build_baseline_projection(df,end,today is None)
     history, forecast, selection = forecast_daily(df,end)
     if history.empty:
         return []
@@ -309,10 +343,48 @@ def build_peak_demand_projection(df, today=None):
     return historical+projected
 
 
-def calculate_peak_demand():
-    df=load_booking_history()
+def build_baseline_projection(df, requested_end, current_view=True):
+    coverage_end=pd.Timestamp(df.attrs['coverage_end'])
+    end=min(requested_end,coverage_end)
+    history=daily_history(df,end)
+    if history.empty:return []
+    stale=requested_end>coverage_end
+    categories=('facility_demand',) if df.attrs.get('facility') else CATEGORIES
+    metadata={'projection_available':False,'forecast_days':FORECAST_DAYS,
+              'history_start':history.index.min().date().isoformat(),'history_end':end.date().isoformat(),
+              'coverage_end':coverage_end.date().isoformat(),'history_days':len(history),'synthetic_history':False,
+              'facility':df.attrs.get('facility'),'facilities':df.attrs.get('facilities',[]),
+              'coverage_gap':stale,'model_note':'Verified GSO requests counted on the first scheduled date. Submission dates are unknown.'}
+    predictions={};selected={}
+    for category in CATEGORIES:
+        series=history[category]
+        sufficient=len(series)>=90 and series.sum()>=20 and (series>0).sum()>=12
+        available=category in categories and sufficient and not stale
+        metadata[category+'_projection_available']=available
+        metadata[category+'_request_count']=int(series.sum())
+        metadata[category+'_reason']=('History covers through '+coverage_end.date().isoformat()+'. More recent records are needed for a current 30-day forecast.' if stale and sufficient else
+                                      'Not enough booking history for a 30-day forecast.' if not sufficient else '')
+        metadata[category+'_peak_warning_available']=False
+        if available:
+            method,scores=select_demand_method(df,end,category)
+            predictions[category]=forecast_demand(df,end,category,method)
+            selected[category]=LABELS[method]
+    metadata['projection_available']=bool(predictions)
+    metadata['projection_method']='; '.join(('Vehicles' if c=='vehicle_demand' else 'Facilities')+': '+m for c,m in selected.items()) or 'Forecast unavailable'
+    metadata['peak_warning_note']='Peak warnings require separate validation on the real records.'
+    historical=[{'date':d.date().isoformat(),'type':'historical',**{c:int(row[c]) if c in categories else None for c in CATEGORIES},**metadata}
+                for d,row in history.iterrows()]
+    projected=[]
+    if predictions:
+        for d in pd.date_range(end+pd.Timedelta(days=1),periods=FORECAST_DAYS):
+            projected.append({'date':d.date().isoformat(),'type':'forecast',**{c:round(float(predictions[c].loc[d]),2) if c in predictions else None for c in CATEGORIES},**metadata})
+    return historical+projected
+
+
+def calculate_peak_demand(facility=None):
+    df=load_booking_history(facility)
     day=pd.Timestamp.now(tz=MANILA).date().isoformat()
-    key=(day,sha256(pd.util.hash_pandas_object(df,index=True).values.tobytes()).hexdigest())
+    key=(day,facility,str(df.attrs),sha256(pd.util.hash_pandas_object(df,index=True).values.tobytes()).hexdigest())
     # Refit when the local day or source records change, not on every page refresh.
     with _PROJECTION_LOCK:
         if _PROJECTION_CACHE.get('key')!=key:

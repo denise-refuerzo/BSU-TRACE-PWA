@@ -79,7 +79,7 @@ module.exports = function registerScheduling(app, pool, requireAuth, sendAssignm
         WHERE EXISTS(SELECT 1 FROM public.asset_blackouts ab WHERE ab.asd_id=$1
           AND ab.start_time < (requested.day+$4::time) AND ab.end_time > (requested.day+$3::time))
         OR EXISTS(SELECT 1 FROM public.bookings b JOIN public.gm_requirements gm USING(booking_id)
-          WHERE gm.asd_id=$1 AND b.reservation_date=requested.day
+          WHERE (gm.asd_id=$1 OR EXISTS (SELECT 1 FROM public.booking_facilities bf WHERE bf.booking_id=b.booking_id AND bf.asd_id=$1)) AND b.reservation_date=requested.day
           AND b.status IN ('Confirmed','Approved','Ongoing','Delayed','Rescheduled','Resource Reassigned')
           AND gm.start_time<$4::time AND gm.end_time>$3::time) LIMIT 1`,[asset.asd_id,dates,start,end]);
       if(!conflicts.rows.length) available.push(asset);

@@ -46,7 +46,7 @@ export default function ResourceBookingModal({
       <div role="dialog" aria-modal="true" aria-labelledby="resource-request-title" className="flex max-h-[94vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-neutral-200 bg-neutral-50 text-left shadow-2xl dark:border-[#42292f] dark:bg-[#180e10]">
         <div className="flex items-start justify-between gap-4 border-b border-red-900 bg-red-800 p-4 text-white dark:bg-red-900 sm:px-6 sm:py-5">
           <div>
-            <h3 id="resource-request-title" className="text-base font-bold">{activeFacility} Request</h3>
+            <h3 id="resource-request-title" className="text-base font-bold">{activeFacility === 'Multimedia Room' ? 'Room' : activeFacility} Request</h3>
             <p className="mt-1 text-xs text-red-100">Complete each section before submitting your request.</p>
           </div>
           <button type="button" aria-label="Close request form" onClick={() => setShowFormModal(false)} className="rounded-lg p-1 text-white/80 hover:bg-white/10 hover:text-white cursor-pointer"><X size={18} /></button>

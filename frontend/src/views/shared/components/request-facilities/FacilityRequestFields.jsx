@@ -52,12 +52,22 @@ export default function FacilityRequestFields({ activeFacility, form, setForm, t
           <input type="time" required min={form.startTime} value={form.endTime} onChange={e => setForm({...form, endTime: e.target.value})} className={inputClass} />
         </label>
       </div>
-      <label className="block text-xs text-neutral-600 dark:text-gray-400">Available {activeFacility === 'Gymnasium' ? 'gymnasium' : 'room'}
+      {activeFacility !== 'Gymnasium' ? <fieldset disabled={facilityOptionsLoading || !form.startTime || !form.endTime}>
+        <legend className="text-xs font-bold text-neutral-600 dark:text-gray-300">Available rooms — select one or more</legend>
+        <p className="mt-1 text-xs text-neutral-500">Selected rooms are submitted together for each intended date.</p>
+        <div className="mt-3 grid gap-2 sm:grid-cols-2">
+          {facilityOptions.map(option => <label key={option.asd_id} className="flex items-center gap-2 rounded-lg border border-neutral-200 p-3 text-sm dark:border-gray-700">
+            <input type="checkbox" checked={(form.assetNames || []).includes(option.asset_name)} onChange={event => setForm(previous => ({...previous,assetNames:event.target.checked ? [...(previous.assetNames || []),option.asset_name] : (previous.assetNames || []).filter(name => name !== option.asset_name)}))} />
+            {option.asset_name}
+          </label>)}
+        </div>
+        {!facilityOptions.length && <p className="mt-2 text-sm text-neutral-500">{facilityOptionsLoading ? 'Checking availability…' : 'Choose a valid schedule to see available rooms.'}</p>}
+      </fieldset> : <label className="block text-xs text-neutral-600 dark:text-gray-400">Available {activeFacility === 'Gymnasium' ? 'gymnasium' : 'room'}
         <select required value={form.assetName || ''} onChange={e => setForm({...form, assetName: e.target.value})} disabled={facilityOptionsLoading || !form.startTime || !form.endTime} className={`${inputClass} disabled:bg-neutral-100 dark:disabled:bg-neutral-900 disabled:text-neutral-400 dark:disabled:text-gray-600 cursor-pointer`}>
           <option value="">{facilityOptionsLoading ? 'Checking availability…' : facilityOptions.length ? 'Choose an available facility' : 'No available facility for this schedule'}</option>
           {facilityOptions.map(option => <option key={option.asd_id} value={option.asset_name}>{option.asset_name}</option>)}
         </select>
-      </label>
+      </label>}
       <p className="text-xs text-neutral-500 dark:text-gray-400">The same time and request details apply to every selected date.</p>
       </div>
       </section>

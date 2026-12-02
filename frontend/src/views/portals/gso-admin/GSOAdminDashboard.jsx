@@ -763,6 +763,7 @@ export default function GSOAdminDashboard() {
               handleOpenIncomingModal={handleOpenIncomingModal}
               demandTimeFilter={demandTimeFilter} setDemandTimeFilter={setDemandTimeFilter}
               chartReadyDemandData={chartReadyDemandData}
+                rawDemandData={peakDemandData}
             />
           )}
 
@@ -845,6 +846,7 @@ export default function GSOAdminDashboard() {
                 processedBottleneckData={processedBottleneckData}
                 demandTimeFilter={demandTimeFilter} setDemandTimeFilter={setDemandTimeFilter}
                 chartReadyDemandData={chartReadyDemandData}
+                rawDemandData={peakDemandData}
                 systemHealth={systemHealth} routePerf={routePerf}
                 administrativeInsights={administrativeInsights}
               />

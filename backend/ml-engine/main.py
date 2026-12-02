@@ -46,10 +46,10 @@ def get_edc_forecasts(route: str | None = None):
         raise HTTPException(status_code=500, detail=f"EDC engine error: {str(e)}")
 
 @app.get("/api/analytics/peak-demand")
-def get_peak_demand_forecast():
+def get_peak_demand_forecast(facility: str | None = None):
     """Endpoint serving hybrid 30-calendar-day demand projections."""
     try:
-        data = calculate_peak_demand()
+        data = calculate_peak_demand(facility)
         return data
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Forecasting engine error: {str(e)}")
